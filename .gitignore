@@ -1,0 +1,13 @@
+# Secrets and certs — never commit
+*.key
+*.pem
+*.p12
+*.pfx
+relay.env
+.env
+.env.*
+!*.example.json
+
+# Generated params
+my-params.json
+certs/

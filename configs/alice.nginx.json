@@ -1,0 +1,23 @@
+{
+  "_comment": "Use this config when nginx runs in front of relay.py (nginx-stream variant). nginx handles TLS and verifies Bob's cert; relay.py runs plain TCP on two loopback ports and hands every non-proxy connection to the nginx site on 127.0.0.1:8080 (nginx/abrelay-site.conf).",
+  "role": "alice",
+  "listen": "127.0.0.1:9443",
+  "control_listen": "127.0.0.1:9444",
+  "tls": false,
+  "nginx_fallback": "127.0.0.1:8080",
+  "ws_path": "<WS_PATH from my-params.json>",
+  "ca_file": "",
+  "cert_file": "",
+  "key_file": "",
+  "server_name": "<DOMAIN>",
+  "proxy_auth_required": true,
+  "proxy_username": "<PROXY_USER>",
+  "proxy_password_env": "ABRELAY_PROXY_PASSWORD",
+  "connect_only": false,
+  "legacy_proxy_auth": false,
+  "static_root": "",
+  "bob_cn": "bob",
+  "limits": {
+    "<paste the limits block from my-params.json here>": null
+  }
+}

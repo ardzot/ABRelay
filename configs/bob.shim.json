@@ -1,0 +1,13 @@
+{
+  "_comment": "Bob with the optional metadata-protection shim (shim/README.md). relay.py speaks plain TCP to the local shim; the shim does TLS with Bob's client cert. ws_host keeps the real domain in the WebSocket Host header.",
+  "role": "bob",
+  "alice": "127.0.0.1:8443",
+  "tls": false,
+  "ws_host": "<DOMAIN>",
+  "ws_path": "<WS_PATH — same as alice.json>",
+  "server_name": "<DOMAIN>",
+  "destination_allowlist": [],
+  "limits": {
+    "<paste the same limits block as alice.json>": null
+  }
+}

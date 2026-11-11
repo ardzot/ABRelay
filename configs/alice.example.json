@@ -1,0 +1,19 @@
+{
+  "role": "alice",
+  "listen": "0.0.0.0:443",
+  "ws_path": "<WS_PATH from my-params.json>",
+  "ca_file": "/etc/abrelay/certs/ca.crt",
+  "cert_file": "/etc/abrelay/certs/alice.crt",
+  "key_file": "/etc/abrelay/certs/alice.key",
+  "server_name": "<DOMAIN>",
+  "proxy_auth_required": true,
+  "proxy_username": "<PROXY_USER>",
+  "proxy_password_env": "ABRELAY_PROXY_PASSWORD",
+  "connect_only": false,
+  "legacy_proxy_auth": false,
+  "static_root": "",
+  "bob_cn": "bob",
+  "limits": {
+    "<paste the limits block from my-params.json here>": null
+  }
+}

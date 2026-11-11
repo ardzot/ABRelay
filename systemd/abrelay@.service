@@ -1,0 +1,69 @@
+# Instantiate as:  abrelay@alice  or  abrelay@bob
+#
+# Pre-flight on the host:
+#   useradd --system --no-create-home --shell /usr/sbin/nologin abrelay
+#   chown -R root:abrelay /opt/abrelay /etc/abrelay
+#   chmod 750 /etc/abrelay  &&  chmod 640 /etc/abrelay/relay.env
+#   # Let the abrelay user read certs but not the CA private key (stays on
+#   # the controlling machine; never uploaded):
+#   chmod 640 /etc/abrelay/certs/*.crt /etc/abrelay/certs/*.key
+
+[Unit]
+Description=ABRelay (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Run as an unprivileged system account, not root.
+User=abrelay
+Group=abrelay
+ExecStart=/usr/bin/python3 /opt/abrelay/bin/relay.py %i --config /etc/abrelay/%i.json
+# Alice reads the proxy password from this file (mode 0640, owned root:abrelay).
+# Bob does not need it; the leading '-' makes it optional.
+EnvironmentFile=-/etc/abrelay/relay.env
+Restart=always
+RestartSec=5s
+TimeoutStopSec=15s
+KillSignal=SIGTERM
+# kill -USR1 <pid> to dump all thread stacks to journal (for debugging hangs)
+StandardOutput=journal
+StandardError=journal
+
+# ----- Capability hardening -----
+# Alice needs CAP_NET_BIND_SERVICE to bind :443.
+# Bob needs no special capabilities.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+# ----- Filesystem hardening -----
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/opt/abrelay /etc/abrelay
+
+# ----- Kernel / namespace hardening -----
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+
+# ----- Network hardening -----
+# Alice uses IPv4+IPv6 TCP; Bob uses the same plus DNS (AF_INET/INET6).
+# AF_UNIX is required for some Python internals (e.g. logging).
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+# ----- Resource limits -----
+LimitNOFILE=8192
+LimitNPROC=512
+
+[Install]
+WantedBy=multi-user.target

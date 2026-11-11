@@ -1,0 +1,26 @@
+# Bob-side uTLS shim: relay.py (bob, "tls": false) -> 127.0.0.1:8443 -> Alice.
+# Replace <ALICE_HOST> and <DOMAIN>.
+[Unit]
+Description=ABRelay Bob uTLS shim (Chrome ClientHello)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=abrelay
+Group=abrelay
+ExecStart=/opt/abrelay/bin/abrelay-shim -listen 127.0.0.1:8443 -connect <ALICE_HOST>:443 -sni <DOMAIN> -cert /etc/abrelay/certs/bob.crt -key /etc/abrelay/certs/bob.key
+Restart=always
+RestartSec=2s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/opt/abrelay /etc/abrelay
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

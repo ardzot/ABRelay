@@ -1,0 +1,13 @@
+{
+  "role": "bob",
+  "alice": "<DOMAIN>:443",
+  "ws_path": "<WS_PATH — same as alice.json>",
+  "ca_file": "/etc/ssl/certs/ca-certificates.crt",
+  "cert_file": "/etc/abrelay/certs/bob.crt",
+  "key_file":  "/etc/abrelay/certs/bob.key",
+  "server_name": "<DOMAIN>",
+  "destination_allowlist": [],
+  "limits": {
+    "<paste the same limits block as alice.json>": null
+  }
+}
