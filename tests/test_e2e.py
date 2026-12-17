@@ -158,12 +158,18 @@ class E2ETests(unittest.TestCase):
             alice2.shutdown()
 
     def test_full_url_http_proxy_rejected(self):
+        # Without credentials an absolute-URI request stays a plain "Not Found"
+        # page (no proxy signals); with credentials it is proxied via http mode.
         target = "127.0.0.1:%d" % self.origin.server_port
         with self.client() as sock:
-            sock.sendall(("GET http://%s/ HTTP/1.1\r\nHost: %s\r\n%sConnection: close\r\n\r\n" % (target, target, AUTH_HEADER)).encode())
+            sock.sendall(("GET http://%s/ HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % (target, target)).encode())
             body = recv_all(sock)
             self.assertTrue(body.startswith(b"HTTP/1.1 404"), body[:80])
             self.assertNotIn(b"origin-ok", body)
+        with self.client() as sock:
+            sock.sendall(("GET http://%s/ HTTP/1.1\r\nHost: %s\r\n%sConnection: close\r\n\r\n" % (target, target, AUTH_HEADER)).encode())
+            body = recv_all(sock)
+            self.assertIn(b"origin-ok", body)
 
     def _socks_auth(self, sock, user, password):
         sock.sendall(b"\x05\x01\x02")

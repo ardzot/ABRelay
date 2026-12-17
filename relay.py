@@ -798,7 +798,9 @@ class Alice:
                 head, complete = self._read_head(sock)
                 if head == b"\x05" and not self.cfg.connect_only:
                     self._proxy_socks(sock, head)
-                elif complete and head.startswith(b"CONNECT ") and proxy_authorized(self.cfg, self._headers(head)):
+                elif complete and proxy_authorized(self.cfg, self._headers(head)):
+                    # Any authorised request is proxied — CONNECT or plain-HTTP
+                    # absolute-URI. Only unauthorised traffic sees the site.
                     sock.settimeout(self.cfg.limits.io_timeout)
                     self._proxy_http(sock, head)
                 else:
@@ -1056,8 +1058,55 @@ class Alice:
         if method.upper() == "CONNECT":
             self._proxy_connect(sock, uri, headers)
             return
-        # Plain-HTTP proxy request with absolute URL — reject without proxy signals
-        self._not_found(sock)
+        # Plain-HTTP proxy request with absolute URL: tunnel it through Bob in
+        # http mode. Behind a TLS frontend nothing crosses the user-Alice-Bob
+        # path in the clear; only the Bob->origin leg is plaintext, exactly as
+        # with CONNECT. Requires proxy credentials; without them this stays a
+        # plain "Not Found" web page.
+        parsed = urllib.parse.urlsplit(uri)
+        if not proxy_authorized(self.cfg, headers) or not parsed.hostname:
+            self._not_found(sock)
+            return
+        self._proxy_plain_http(
+            sock, "%s:%d" % (parsed.hostname, parsed.port or 80), self._origin_form(first)
+        )
+
+    def _proxy_plain_http(self, sock: socket.socket, target: str, request: bytes) -> None:
+        try:
+            mux, sid = self._new_stream(target, "http", sock)
+        except ConnectionError:
+            sock.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+            return
+        try:
+            mux.wait_open(sid)
+        except Exception:
+            sock.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+            mux.finish(sid)
+            return
+        mux.send(sid, DATA, request)
+        self._forward_client(mux, sock, sid)
+
+    @staticmethod
+    def _origin_form(head: bytes) -> bytes:
+        """Rewrite an absolute-URI proxy request to origin-form for the origin.
+
+        Rewrites the request line ("GET http://host/path" -> "GET /path"), adds
+        Host when missing, and drops Proxy-* headers so relay credentials never
+        reach the target server.
+        """
+        lines = head.decode("latin1").split("\r\n")
+        method, uri, version = lines[0].split(" ", 2)
+        parsed = urllib.parse.urlsplit(uri)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        header_lines = [line for line in lines[1:] if line]
+        kept = [line for line in header_lines
+                if not line.split(":", 1)[0].strip().lower().startswith("proxy-")]
+        names = {line.split(":", 1)[0].strip().lower() for line in kept if ":" in line}
+        if "host" not in names:
+            kept.append("Host: %s" % parsed.netloc)
+        return ("\r\n".join(["%s %s %s" % (method, path, version)] + kept) + "\r\n\r\n").encode("latin1")
 
     def _not_found(self, sock: socket.socket) -> None:
         body = b"<html><body>Not Found</body></html>"
