@@ -37,6 +37,7 @@ import json
 import logging
 import os
 import pathlib
+import queue
 import random
 import signal
 import socket
@@ -60,6 +61,8 @@ OPEN   = 0x10
 DATA   = 0x20
 CLOSE  = 0x30
 OPENED = 0x40
+PAUSE  = 0x50
+RESUME = 0x60
 PING   = 0x90
 PONG   = 0x91
 PAD    = 0xFE
@@ -76,6 +79,11 @@ class Limits:
     # closed, so a low value cuts large downloads, uploads and video
     # mid-transfer; 1 TiB is effectively unlimited.
     max_stream_bytes: int = 1 << 40
+    # A slow destination pauses only its own stream. The cap bounds queued
+    # data if a peer keeps sending after PAUSE (including older peers).
+    stream_pause_high: int = 384 * 1024
+    stream_pause_low: int = 96 * 1024
+    stream_stall_bytes: int = 8 * 1024 * 1024
     idle_timeout: float = 300.0
     heartbeat_min: float = 15.0
     heartbeat_max: float = 30.0
@@ -85,8 +93,7 @@ class Limits:
     shutdown_timeout: float = 5.0
     # Timeout for the TLS/HTTP handshake before the first relay frame.
     handshake_timeout: float = 15.0
-    # Write timeout on stream sockets (clients / Bob's outbound).
-    # Prevents one stalled peer from blocking the shared control-channel reader.
+    # A stalled stream write times out; it never blocks the control reader.
     io_timeout: float = 20.0
     # Read/write timeout on the control channel WebSocket itself.
     control_timeout: float = 30.0
@@ -102,6 +109,8 @@ class Limits:
             raise ValueError("stream and byte limits must be positive")
         if self.max_frame_bytes < 1024:
             raise ValueError("max_frame_bytes must be at least 1024")
+        if not 0 < self.stream_pause_low < self.stream_pause_high < self.stream_stall_bytes:
+            raise ValueError("invalid stream flow-control limits")
         if not 0 <= self.padding_min <= self.padding_max <= self.max_frame_bytes - 5:
             raise ValueError("invalid padding bounds")
         if not 0 < self.heartbeat_min <= self.heartbeat_max:
@@ -498,9 +507,8 @@ def stream_recv(mux: "Mux", sid: int, sock: socket.socket) -> bytes:
         try:
             return sock.recv(32 * 1024)
         except socket.timeout:
-            with mux.state_lock:
-                seen = mux.stream_seen.get(sid)
-            if seen is None or time.monotonic() - seen > mux.limits.idle_timeout:
+            idle = mux.stream_idle(sid)
+            if idle is None or idle > mux.limits.idle_timeout:
                 return b""
 
 
@@ -509,33 +517,35 @@ class StreamLimitError(ConnectionError):
 
 
 class Mux:
+    """Thread-safe sender and stream registry over one WebSocket."""
+
     def __init__(self, sock: socket.socket, limits: Limits, client_side: bool = False):
-        self.sock = sock
-        self.limits = limits
+        self.sock, self.limits = sock, limits
         self.client_side = client_side
         self.last_activity = time.monotonic()
         self.last_rx = time.monotonic()
         self.reader_done = threading.Event()
-        # Timeout on the control WebSocket socket bounds both reads (retried via
-        # keep_waiting) and writes (a stalled write fails fast instead of blocking).
+        # Bound every write on the shared control socket; reads retry on timeout.
         sock.settimeout(limits.control_timeout)
         self.lock = threading.Lock()
         self.state_lock = threading.Condition()
         self.closed = threading.Event()
         self.draining = False
         self.streams: Dict[int, socket.socket] = {}
+        self.write_queues: Dict[int, queue.Queue[bytes]] = {}
+        self.pending_write_bytes: Dict[int, int] = {}
+        self.draining_streams: Set[int] = set()
         self.stream_bytes: Dict[int, int] = {}
         self.stream_seen: Dict[int, float] = {}
         self.ready: Dict[int, threading.Event] = {}
         self.errors: Dict[int, str] = {}
-
-    def keep_waiting(self) -> bool:
-        """Return True while the channel is open (used by ws_recv retry loop)."""
-        return not self.closed.is_set()
-
-    def mark_rx(self) -> None:
-        """Record that a frame arrived (called by reader after every ws_recv)."""
-        self.last_rx = time.monotonic()
+        # Flow control: tx_paused = peer told us to stop sending DATA on the
+        # stream; rx_paused = we told the peer to stop (its client is slow).
+        self.tx_paused: Set[int] = set()
+        self.rx_paused: Set[int] = set()
+        self.rx_paused_sent: Set[int] = set()
+        self.flow_signals: "queue.Queue[int]" = queue.Queue()
+        self.flow_thread: Optional[threading.Thread] = None
 
     def register(self, sid: int, sock: socket.socket) -> None:
         with self.state_lock:
@@ -543,14 +553,17 @@ class Mux:
                 raise ConnectionError("relay is shutting down")
             if sid == 0 or sid in self.streams or len(self.streams) >= self.limits.max_streams:
                 raise StreamLimitError("stream limit reached or invalid stream ID")
-            # io_timeout on stream sockets bounds sendall() in receive().
-            # A stalled client or destination closes only its own stream, not
-            # the shared control-channel reader.
             sock.settimeout(self.limits.io_timeout)
             self.streams[sid] = sock
+            # Unbounded: PAUSE/RESUME flow control keeps it small; only a peer
+            # that ignores PAUSE can grow it, up to limits.stream_stall_bytes.
+            writes: queue.Queue[bytes] = queue.Queue()
+            self.write_queues[sid] = writes
+            self.pending_write_bytes[sid] = 0
             self.stream_bytes[sid] = 0
             self.stream_seen[sid] = time.monotonic()
             self.ready[sid] = threading.Event()
+        threading.Thread(target=self._write_stream, args=(sid, sock, writes), daemon=True).start()
 
     def account(self, sid: int, size: int) -> None:
         with self.state_lock:
@@ -561,6 +574,18 @@ class Mux:
             self.stream_bytes[sid] += size
             self.stream_seen[sid] = time.monotonic()
 
+    def keep_waiting(self) -> bool:
+        """Return True while the control channel is open."""
+        return not self.closed.is_set()
+
+    def mark_rx(self) -> None:
+        self.last_rx = time.monotonic()
+
+    def stream_idle(self, sid: int) -> Optional[float]:
+        with self.state_lock:
+            seen = self.stream_seen.get(sid)
+        return None if seen is None else time.monotonic() - seen
+
     def get_stream(self, sid: int) -> Optional[socket.socket]:
         with self.state_lock:
             return self.streams.get(sid)
@@ -568,6 +593,12 @@ class Mux:
     def finish(self, sid: int, error: str = "") -> None:
         with self.state_lock:
             sock = self.streams.pop(sid, None)
+            self.write_queues.pop(sid, None)
+            self.pending_write_bytes.pop(sid, None)
+            self.draining_streams.discard(sid)
+            self.tx_paused.discard(sid)
+            self.rx_paused.discard(sid)
+            self.rx_paused_sent.discard(sid)
             self.stream_bytes.pop(sid, None)
             self.stream_seen.pop(sid, None)
             event = self.ready.pop(sid, None)
@@ -592,8 +623,8 @@ class Mux:
 
     def wait_open(self, sid: int) -> None:
         with self.state_lock:
-            ev = self.ready.get(sid)
-        if ev is None or not ev.wait(self.limits.connect_timeout + 1):
+            event = self.ready.get(sid)
+        if event is None or not event.wait(self.limits.connect_timeout + 1):
             raise TimeoutError("destination open timed out")
         with self.state_lock:
             error = self.errors.pop(sid, "")
@@ -601,25 +632,138 @@ class Mux:
         if error:
             raise ConnectionError(error)
 
-    def receive(self, sid: int, body: bytes) -> None:
-        sock = self.get_stream(sid)
-        if sock is None:
-            return
+    def finish_after_drain(self, sid: int) -> None:
+        with self.state_lock:
+            if sid in self.streams:
+                self.draining_streams.add(sid)
+
+    def _write_stream(self, sid: int, sock: socket.socket, writes: queue.Queue[bytes]) -> None:
         try:
-            self.account(sid, len(body))
-            sock.sendall(body)
-        except (OSError, StreamLimitError):
+            while not self.closed.is_set():
+                try:
+                    body = writes.get(timeout=0.1)
+                except queue.Empty:
+                    with self.state_lock:
+                        if self.streams.get(sid) is not sock or sid in self.draining_streams:
+                            break
+                        self._resume_if_drained(sid)
+                    continue
+                with self.state_lock:
+                    if self.streams.get(sid) is not sock:
+                        break
+                sock.sendall(body)
+                with self.state_lock:
+                    if sid in self.pending_write_bytes:
+                        self.pending_write_bytes[sid] -= len(body)
+                    self._resume_if_drained(sid)
+                    if sid in self.streams and writes.empty() and sid in self.draining_streams:
+                        break
+        except OSError:
+            if not self.closed.is_set():
+                try:
+                    self.send(sid, CLOSE)
+                except (ConnectionError, OSError):
+                    pass
+        finally:
+            self.finish(sid)
+
+    def _resume_if_drained(self, sid: int) -> None:
+        # Caller holds state_lock.
+        if sid in self.rx_paused and self.pending_write_bytes.get(sid, 0) <= self.limits.stream_pause_low:
+            self.rx_paused.discard(sid)
+            self._signal_flow(sid)
+
+    def _signal_flow(self, sid: int) -> None:
+        # Caller holds state_lock. One thread serialises PAUSE/RESUME per mux so
+        # the peer always ends up with the latest state, never a stale PAUSE.
+        self.flow_signals.put(sid)
+        if not self.closed.is_set() and (self.flow_thread is None or not self.flow_thread.is_alive()):
+            self.flow_thread = threading.Thread(target=self._flow_loop, daemon=True)
+            self.flow_thread.start()
+
+    def _flow_loop(self) -> None:
+        while not self.closed.is_set():
             try:
-                self.send(sid, CLOSE, b"stream failed")
-            finally:
-                self.finish(sid)
+                sid = self.flow_signals.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            with self.state_lock:
+                if sid not in self.streams:
+                    continue
+                want = sid in self.rx_paused
+                sent = sid in self.rx_paused_sent
+                kind = PAUSE if want else RESUME
+            if want == sent:
+                continue
+            try:
+                self.send(sid, kind)
+            except (ConnectionError, OSError):
+                return
+            with self.state_lock:
+                if want:
+                    self.rx_paused_sent.add(sid)
+                else:
+                    self.rx_paused_sent.discard(sid)
+
+    def set_tx_paused(self, sid: int, paused: bool) -> None:
+        with self.state_lock:
+            if sid not in self.streams:
+                return
+            if paused:
+                self.tx_paused.add(sid)
+            else:
+                self.tx_paused.discard(sid)
+            self.state_lock.notify_all()
+
+    def _wait_sendable(self, sid: int) -> None:
+        # Blocks only this stream's sender while the peer's client drains;
+        # the control reader and other streams are never affected.
+        with self.state_lock:
+            while sid in self.tx_paused and not self.closed.is_set():
+                seen = self.stream_seen.get(sid)
+                idle = None if seen is None else time.monotonic() - seen
+                if idle is None or idle > self.limits.idle_timeout:
+                    raise ConnectionError("stream paused past idle_timeout")
+                self.state_lock.wait(1.0)
+            if sid not in self.streams:
+                raise ConnectionError("stream is closed")
+
+    def receive(self, sid: int, body: bytes) -> None:
+        with self.state_lock:
+            writes = self.write_queues.get(sid)
+            if writes is None or sid in self.draining_streams:
+                return
+            try:
+                if self.stream_bytes[sid] + len(body) > self.limits.max_stream_bytes:
+                    raise StreamLimitError("stream byte limit reached")
+                if self.pending_write_bytes[sid] + len(body) > self.limits.stream_stall_bytes:
+                    raise queue.Full
+                writes.put_nowait(body)
+                self.pending_write_bytes[sid] += len(body)
+                self.stream_bytes[sid] += len(body)
+                self.stream_seen[sid] = time.monotonic()
+                if self.pending_write_bytes[sid] >= self.limits.stream_pause_high and sid not in self.rx_paused:
+                    self.rx_paused.add(sid)
+                    self._signal_flow(sid)
+                return
+            except (queue.Full, StreamLimitError):
+                pass
+        self.finish(sid)
+        threading.Thread(target=self._notify_stream_closed, args=(sid,), daemon=True).start()
+
+    def _notify_stream_closed(self, sid: int) -> None:
+        try:
+            self.send(sid, CLOSE, b"stream stalled or byte limit reached")
+        except (ConnectionError, OSError):
+            pass
 
     def send(self, stream_id: int, kind: int, payload: bytes = b"") -> None:
         if len(payload) + 5 > self.limits.max_frame_bytes:
             raise ValueError("relay frame exceeds limit")
         if kind == DATA:
+            self._wait_sendable(stream_id)
             self.account(stream_id, len(payload))
-        failed: Optional[OSError] = None
+        failed: Optional[BaseException] = None
         with self.lock:
             if self.closed.is_set():
                 raise ConnectionError("relay is closed")
@@ -632,7 +776,7 @@ class Mux:
                 if kind not in (PING, PONG, PAD):
                     self.last_activity = time.monotonic()
         if failed is not None:
-            LOG.warning("control channel send failed: %s; closing", failed)
+            LOG.warning("control channel send failed: %s; closing", failed or type(failed).__name__)
             self.close()
             raise ConnectionError("control channel send failed")
 
@@ -657,10 +801,6 @@ class Mux:
         for sid in ids:
             self.finish(sid)
 
-
-# ---------------------------------------------------------------------------
-# Alice
-# ---------------------------------------------------------------------------
 
 class Alice:
     def __init__(self, cfg: Config):
@@ -935,7 +1075,11 @@ class Alice:
                 elif kind == DATA:
                     mux.receive(sid, body)
                 elif kind == CLOSE:
-                    mux.finish(sid)
+                    mux.finish_after_drain(sid)
+                elif kind == PAUSE:
+                    mux.set_tx_paused(sid, True)
+                elif kind == RESUME:
+                    mux.set_tx_paused(sid, False)
         except Exception as exc:
             LOG.info("control reader stopped: %s", exc or type(exc).__name__)
         finally:
@@ -1249,7 +1393,11 @@ class Bob:
                 elif kind == DATA:
                     mux.receive(sid, body)
                 elif kind == CLOSE:
-                    mux.finish(sid)
+                    mux.finish_after_drain(sid)
+                elif kind == PAUSE:
+                    mux.set_tx_paused(sid, True)
+                elif kind == RESUME:
+                    mux.set_tx_paused(sid, False)
         finally:
             sender_stop.set()
             mux.close()

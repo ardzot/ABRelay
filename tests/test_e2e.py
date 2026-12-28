@@ -26,6 +26,17 @@ AUTH_HEADER = "Proxy-Authorization: Basic %s\r\n" % base64.b64encode(
 
 class OriginHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/bulk":
+            size = 3 * 1024 * 1024
+            self.send_response(200)
+            self.send_header("Content-Length", str(size))
+            self.end_headers()
+            try:
+                for _ in range(size // 65536):
+                    self.wfile.write(b"x" * 65536)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         body = b"origin-ok"
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
@@ -122,6 +133,19 @@ class E2ETests(unittest.TestCase):
             self.assertTrue(status.startswith(b"HTTP/1.1 200"), status)
             sock.sendall(("GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % target).encode())
             self.assertIn(b"origin-ok", recv_all(sock))
+
+    def test_bulk_transfer_drains_before_close(self):
+        target = "127.0.0.1:%d" % self.origin.server_port
+        with self.client() as sock:
+            sock.sendall(("CONNECT %s HTTP/1.1\r\nHost: %s\r\n%s\r\n" % (target, target, AUTH_HEADER)).encode())
+            self.assertTrue(relay.recv_until(sock, b"\r\n\r\n", limit=4096).startswith(b"HTTP/1.1 200"))
+            sock.sendall(("GET /bulk HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n" % target).encode())
+            sock.settimeout(10)
+            data = recv_all(sock)
+            header, body = data.split(b"\r\n\r\n", 1)
+            self.assertIn(b"200", header.split(b"\r\n", 1)[0])
+            self.assertEqual(len(body), 3 * 1024 * 1024)
+            self.assertEqual(body, b"x" * (3 * 1024 * 1024))
 
     def test_connect_no_credentials_silent_close(self):
         target = "127.0.0.1:%d" % self.origin.server_port

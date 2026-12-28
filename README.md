@@ -352,6 +352,14 @@ the `limits` block of both configs. That closes every stream at 64 MiB, which
 cuts large downloads, uploads and video mid-transfer. Remove the key from
 `alice.json` and `bob.json` (or set it to `1099511627776`) before restarting.
 
+Each stream now has its own writer: a slow client no longer blocks other streams.
+Peers at this version exchange PAUSE/RESUME frames when a per-stream backlog
+builds up. Older peers ignore those frames, so **upgrade both Alice and Bob**
+to benefit from flow control. The new `stream_pause_high`, `stream_pause_low`
+and `stream_stall_bytes` limits are optional; add the same values to both
+configs if you want to tune them. The old proxy socket `io_timeout` remains
+20 seconds, so a client that never drains is still closed after that interval.
+
 **Rotate proxy password**:
 
 ```bash
