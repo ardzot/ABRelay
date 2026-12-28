@@ -1,5 +1,10 @@
 # ABRelay
 
+**Current release: v0.1.0.** Check your installed version with
+`python3 relay.py --version`. This version adds per-stream flow control and
+independent writers; see [Maintenance](#maintenance) when upgrading an existing
+Alice/Bob pair.
+
 Reverse-tunnel relay. Bob dials out to Alice; every proxy connection is
 multiplexed back through that one channel. Clients see Bob's exit IP. No
 inbound port on Bob is ever opened.

@@ -14,6 +14,12 @@ import relay
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_version_is_available_without_server_config(self):
+        import subprocess
+        result = subprocess.run([sys.executable, relay.__file__, "--version"],
+                                capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout.strip(), "ABRelay " + relay.__version__)
+
     def test_proxy_authorization(self):
         cfg = relay.Config(role="alice", proxy_username="user", proxy_password="pass")
         self.assertTrue(relay.proxy_authorized(cfg, {"proxy-authorization": "Basic dXNlcjpwYXNz"}))

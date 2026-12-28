@@ -50,6 +50,7 @@ import urllib.parse
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 LOG = logging.getLogger("abrelay")
+__version__ = "0.1.0"
 
 # ---------------------------------------------------------------------------
 # Frame type codes.
@@ -1490,6 +1491,7 @@ def main() -> None:
     import argparse
     faulthandler.enable()
     parser = argparse.ArgumentParser(description="ABRelay reverse tunnel")
+    parser.add_argument("--version", action="version", version="ABRelay " + __version__)
     parser.add_argument("role", choices=["alice", "bob"])
     parser.add_argument("--config", required=True, help="path to JSON config file")
     parser.add_argument("--log", default="warning",
