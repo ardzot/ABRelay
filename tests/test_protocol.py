@@ -85,6 +85,28 @@ class ProtocolTests(unittest.TestCase):
         finally:
             right.close()
 
+    def test_default_limits_allow_streams_past_64_mib(self):
+        left, right = socket.socketpair()
+        stream, stream_peer = socket.socketpair()
+        try:
+            mux = relay.Mux(left, relay.Limits())
+            mux.register(1, stream)
+            mux.account(1, 64 * 1024 * 1024)
+            mux.account(1, 1024 * 1024)
+            self.assertIsNotNone(mux.get_stream(1))
+            mux.close()
+        finally:
+            right.close()
+            stream_peer.close()
+
+    def test_websocket_mask_matches_rfc6455(self):
+        key = b"\x01\x80\xff\x37"
+        for n in (0, 1, 2, 3, 4, 5, 7, 8, 125, 126, 65535, 65536, 32 * 1024 + 3):
+            payload = os.urandom(n)
+            expected = bytes(b ^ key[i % 4] for i, b in enumerate(payload))
+            self.assertEqual(relay.ws_mask(payload, key), expected)
+            self.assertEqual(relay.ws_mask(expected, key), payload)
+
     def test_mux_drain_closes_streams(self):
         left, right = socket.socketpair()
         try:

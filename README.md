@@ -347,6 +347,11 @@ ssh root@<ALICE_HOST> "systemctl restart abrelay@alice"
 ssh root@<BOB_HOST>   "systemctl restart abrelay@bob"
 ```
 
+Installs created before this version have `"max_stream_bytes": 67108864` in
+the `limits` block of both configs. That closes every stream at 64 MiB, which
+cuts large downloads, uploads and video mid-transfer. Remove the key from
+`alice.json` and `bob.json` (or set it to `1099511627776`) before restarting.
+
 **Rotate proxy password**:
 
 ```bash

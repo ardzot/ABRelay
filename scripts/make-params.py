@@ -52,7 +52,7 @@ params = {
         "max_threads": 256,
         "max_streams": 128,
         "max_frame_bytes": 262144,
-        "max_stream_bytes": 67108864,
+        "max_stream_bytes": 1099511627776,
         "idle_timeout": idle_timeout,
         "heartbeat_min": heartbeat_min,
         "heartbeat_max": heartbeat_max,

@@ -72,7 +72,10 @@ class Limits:
     max_threads: int = 256
     max_streams: int = 128
     max_frame_bytes: int = 256 * 1024
-    max_stream_bytes: int = 64 * 1024 * 1024
+    # Per stream, both directions combined. A stream that reaches the limit is
+    # closed, so a low value cuts large downloads, uploads and video
+    # mid-transfer; 1 TiB is effectively unlimited.
+    max_stream_bytes: int = 1 << 40
     idle_timeout: float = 300.0
     heartbeat_min: float = 15.0
     heartbeat_max: float = 30.0
@@ -334,9 +337,22 @@ def ws_send(sock: socket.socket, payload: bytes, opcode: int = 2, mask: bool = F
         header = bytes([first, (0x80 if mask else 0) | 127]) + struct.pack("!Q", n)
     if mask:
         key_bytes = os.urandom(4)
-        payload = bytes(b ^ key_bytes[i % 4] for i, b in enumerate(payload))
+        payload = ws_mask(payload, key_bytes)
         header += key_bytes
     sock.sendall(header + payload)
+
+
+def ws_mask(payload: bytes, key: bytes) -> bytes:
+    """XOR payload with the repeating 4-byte key (RFC 6455 masking).
+
+    One big-integer XOR instead of a per-byte Python loop: the loop pinned a
+    CPU core at a few MB/s and capped every stream sharing the channel.
+    """
+    n = len(payload)
+    if not n:
+        return payload
+    pad = (key * (n // 4 + 1))[:n]
+    return (int.from_bytes(payload, "big") ^ int.from_bytes(pad, "big")).to_bytes(n, "big")
 
 
 def ws_recv(sock: socket.socket, max_bytes: int,
@@ -369,7 +385,7 @@ def ws_recv(sock: socket.socket, max_bytes: int,
     mask_key = recv_exact(sock, 4) if masked else b""
     payload = recv_exact(sock, n)
     if masked:
-        payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+        payload = ws_mask(payload, mask_key)
     return opcode, payload
 
 
