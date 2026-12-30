@@ -125,6 +125,33 @@ class E2ETests(unittest.TestCase):
         raw = socket.create_connection(("127.0.0.1", self.port), timeout=10)
         return ctx.wrap_socket(raw, server_hostname="alice.local")
 
+    def test_replacing_tls_channel_retires_old_reader(self):
+        self.bob.shutdown()
+        previous = None
+        current = None
+        try:
+            for _ in range(int(os.environ.get("ABRELAY_TEST_REPLACEMENTS", "3")) + 1):
+                old = self.alice.mux
+                current = self.client("bob")
+                relay.ws_client_handshake(current, "alice.local", "/test/ws")
+                deadline = time.monotonic() + 2
+                while self.alice.mux is old and time.monotonic() < deadline:
+                    time.sleep(.005)
+                self.assertIsNot(self.alice.mux, old)
+                self.assertTrue(old.reader_done.wait(2))
+                self.assertTrue(old.retired.wait(2))
+                self.assertEqual(old.sock.fileno(), -1)
+                if previous:
+                    previous.close()
+                previous = current
+                relay.ws_send(current, b"check", opcode=9, mask=True)
+                self.assertEqual(relay.ws_recv(current, 1024), (10, b"check"))
+        finally:
+            if current:
+                current.close()
+            if previous:
+                previous.close()
+
     def test_connect_tunnel(self):
         target = "127.0.0.1:%d" % self.origin.server_port
         with self.client() as sock:

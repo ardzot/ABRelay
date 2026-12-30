@@ -1,9 +1,10 @@
 # ABRelay
 
-**Current release: v0.1.0.** Check your installed version with
-`python3 relay.py --version`. This version adds per-stream flow control and
-independent writers; see [Maintenance](#maintenance) when upgrading an existing
-Alice/Bob pair.
+**Current release: 0.1.1**. Check with `python3 relay.py --version`.
+
+This patch fixes socket cleanup during reconnection, keeps stream writes
+time-limited and bounds queued data across streams. Existing configurations
+and the 0.1.0 wire format remain compatible.
 
 Reverse-tunnel relay. Bob dials out to Alice; every proxy connection is
 multiplexed back through that one channel. Clients see Bob's exit IP. No
@@ -364,6 +365,12 @@ to benefit from flow control. The new `stream_pause_high`, `stream_pause_low`
 and `stream_stall_bytes` limits are optional; add the same values to both
 configs if you want to tune them. The old proxy socket `io_timeout` remains
 20 seconds, so a client that never drains is still closed after that interval.
+
+In 0.1.1, `limits.queue_budget` defaults to 67,108,864 bytes per control
+channel, including payloads being written. `limits.queue_frames` defaults to
+4,096 waiting frames per stream. If a new frame exceeds a limit, the
+receiving peer closes the stream that submitted it. These limits do not
+cap total process memory. Leave the new keys out of 0.1.0 configurations.
 
 **Rotate proxy password**:
 

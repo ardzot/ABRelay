@@ -50,7 +50,7 @@ import urllib.parse
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 LOG = logging.getLogger("abrelay")
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 # ---------------------------------------------------------------------------
 # Frame type codes.
@@ -104,10 +104,14 @@ class Limits:
     # After watchdog closes the channel, the reader must exit within this many
     # seconds or the process exits so systemd can restart it.
     reader_exit_timeout: float = 5.0
+    queue_budget: int = 64 * 1024 * 1024
+    queue_frames: int = 4096
 
     def __post_init__(self) -> None:
         if min(self.max_threads, self.max_streams, self.max_stream_bytes) < 1:
             raise ValueError("stream and byte limits must be positive")
+        if self.queue_budget < self.max_frame_bytes or self.queue_frames < 1:
+            raise ValueError("invalid queue limits")
         if self.max_frame_bytes < 1024:
             raise ValueError("max_frame_bytes must be at least 1024")
         if not 0 < self.stream_pause_low < self.stream_pause_high < self.stream_stall_bytes:
@@ -529,6 +533,9 @@ class Mux:
         # Bound every write on the shared control socket; reads retry on timeout.
         sock.settimeout(limits.control_timeout)
         self.lock = threading.Lock()
+        self.read_lock = threading.Lock()
+        self.retired = threading.Event()
+        self.queued_bytes = 0
         self.state_lock = threading.Condition()
         self.closed = threading.Event()
         self.draining = False
@@ -556,9 +563,7 @@ class Mux:
                 raise StreamLimitError("stream limit reached or invalid stream ID")
             sock.settimeout(self.limits.io_timeout)
             self.streams[sid] = sock
-            # Unbounded: PAUSE/RESUME flow control keeps it small; only a peer
-            # that ignores PAUSE can grow it, up to limits.stream_stall_bytes.
-            writes: queue.Queue[bytes] = queue.Queue()
+            writes: queue.Queue[bytes] = queue.Queue(maxsize=self.limits.queue_frames)
             self.write_queues[sid] = writes
             self.pending_write_bytes[sid] = 0
             self.stream_bytes[sid] = 0
@@ -595,7 +600,7 @@ class Mux:
         with self.state_lock:
             sock = self.streams.pop(sid, None)
             self.write_queues.pop(sid, None)
-            self.pending_write_bytes.pop(sid, None)
+            self.queued_bytes -= self.pending_write_bytes.pop(sid, 0)
             self.draining_streams.discard(sid)
             self.tx_paused.discard(sid)
             self.rx_paused.discard(sid)
@@ -654,12 +659,16 @@ class Mux:
                         break
                 sock.sendall(body)
                 with self.state_lock:
-                    if sid in self.pending_write_bytes:
+                    if self.streams.get(sid) is sock:
                         self.pending_write_bytes[sid] -= len(body)
+                        self.queued_bytes -= len(body)
                     self._resume_if_drained(sid)
                     if sid in self.streams and writes.empty() and sid in self.draining_streams:
                         break
         except OSError:
+            # Release the stalled socket and its queue budget before a
+            # potentially slow control-channel write.
+            self.finish(sid)
             if not self.closed.is_set():
                 try:
                     self.send(sid, CLOSE)
@@ -739,7 +748,10 @@ class Mux:
                     raise StreamLimitError("stream byte limit reached")
                 if self.pending_write_bytes[sid] + len(body) > self.limits.stream_stall_bytes:
                     raise queue.Full
+                if self.queued_bytes + len(body) > self.limits.queue_budget:
+                    raise queue.Full
                 writes.put_nowait(body)
+                self.queued_bytes += len(body)
                 self.pending_write_bytes[sid] += len(body)
                 self.stream_bytes[sid] += len(body)
                 self.stream_seen[sid] = time.monotonic()
@@ -792,13 +804,34 @@ class Mux:
                 self.state_lock.wait(remaining)
         self.close()
 
+    def read_frame(self):
+        with self.read_lock:
+            if self.closed.is_set():
+                raise ConnectionError("relay closed")
+            return ws_recv(self.sock, self.limits.max_frame_bytes, self.keep_waiting)
+
+    def pong(self, payload):
+        with self.lock:
+            if not self.closed.is_set():
+                ws_send(self.sock, payload, opcode=10, mask=self.client_side)
+
     def close(self) -> None:
         with self.state_lock:
             if self.closed.is_set():
                 return
             self.closed.set()
             ids = list(self.streams)
-        close_socket(self.sock)
+        # Wake both directions without clearing SSLSocket's TLS state. Do
+        # not release the descriptor for reuse while a reader is polling it.
+        try:
+            socket.socket.shutdown(self.sock, socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            with self.read_lock, self.lock:
+                self.sock.close()
+        finally:
+            self.retired.set()
         for sid in ids:
             self.finish(sid)
 
@@ -1032,16 +1065,16 @@ class Alice:
             "Sec-WebSocket-Accept: %s\r\n\r\n" % ws_accept(key)
         ).encode("ascii"))
         LOG.info("control channel accepted: CN=%s", cn)
-        # Close old mux before replacing to avoid orphaned streams.
-        previous, self.mux = self.mux, None
-        if previous is not None and not previous.closed.is_set():
-            LOG.info("replacing previous control channel")
-            previous.close()
         mux = Mux(sock, self.cfg.limits, client_side=False)
-        self.mux = mux
+        with self.stream_lock:
+            previous, self.mux = self.mux, mux
+        if previous is not None:
+            previous.close()
         threading.Thread(target=self._control_reader, args=(mux,), daemon=True).start()
         start_watchdog(mux, "Alice")
         self._heartbeat(mux)
+        # _accept also closes the socket on return.
+        mux.retired.wait()
 
     def _heartbeat(self, mux: Mux) -> None:
         try:
@@ -1054,12 +1087,12 @@ class Alice:
     def _control_reader(self, mux: Mux) -> None:
         try:
             while not mux.closed.is_set():
-                op, payload = ws_recv(mux.sock, mux.limits.max_frame_bytes, mux.keep_waiting)
+                op, payload = mux.read_frame()
                 mux.mark_rx()
                 if op == 8:
                     break
                 if op == 9:
-                    ws_send(mux.sock, payload, opcode=10)
+                    mux.pong(payload)
                     continue
                 if op != 2:
                     continue
@@ -1090,14 +1123,18 @@ class Alice:
     # --- proxy streams ---
 
     def _new_stream(self, target: str, mode: str, client: socket.socket) -> Tuple[Mux, int]:
-        mux = self.mux
-        if mux is None or mux.closed.is_set():
-            raise ConnectionError("Bob is not connected")
         with self.stream_lock:
+            mux = self.mux
+            if mux is None or mux.closed.is_set():
+                raise ConnectionError("Bob is not connected")
             sid = self.next_stream
             self.next_stream += 2
             mux.register(sid, client)
-        mux.send(sid, OPEN, (mode + " " + target).encode())
+        try:
+            mux.send(sid, OPEN, (mode + " " + target).encode())
+        except Exception:
+            mux.finish(sid)
+            raise
         return mux, sid
 
     def _forward_client(self, mux: Mux, client: socket.socket, sid: int) -> None:
@@ -1361,7 +1398,11 @@ class Bob:
     def _session(self) -> None:
         sock = self._connect()
         host, _ = parse_host_port(self.cfg.alice)
-        ws_client_handshake(sock, self.cfg.ws_host or self.cfg.server_name or host, self.cfg.ws_path)
+        try:
+            ws_client_handshake(sock, self.cfg.ws_host or self.cfg.server_name or host, self.cfg.ws_path)
+        except Exception:
+            close_socket(sock)
+            raise
         # Reset the reconnect delay once the channel is up: sessions always end
         # with an error, so a reset after a clean return never happens.
         self.backoff = 1.0
@@ -1373,12 +1414,12 @@ class Bob:
         start_watchdog(mux, "Bob")
         try:
             while True:
-                op, payload = ws_recv(sock, self.cfg.limits.max_frame_bytes, mux.keep_waiting)
+                op, payload = mux.read_frame()
                 mux.mark_rx()
                 if op == 8:
                     raise ConnectionError("Alice closed the connection")
                 if op == 9:
-                    ws_send(sock, payload, opcode=10, mask=True)
+                    mux.pong(payload)
                     continue
                 if op != 2:
                     continue
@@ -1431,14 +1472,17 @@ class Bob:
                     remote = socket.create_connection(
                         (address, rport), timeout=self.cfg.limits.connect_timeout
                     )
-                    # Clear the connect timeout — do not let it bleed into reads.
-                    remote.settimeout(None)
+                    # register() switches from connect_timeout to io_timeout.
                     break
                 except OSError:
                     continue
             if remote is None:
                 raise OSError("could not connect to destination")
-            mux.register(sid, remote)
+            try:
+                mux.register(sid, remote)
+            except Exception:
+                close_socket(remote)
+                raise
         except Exception as exc:
             err = ("ERR " + str(exc)).encode("utf-8", "replace")[: mux.limits.max_frame_bytes - 5]
             try:
@@ -1455,10 +1499,14 @@ class Bob:
                 pass
             mux.finish(sid)
             return
-        mux.send(sid, OPENED)
-        threading.Thread(
-            target=self._pump_remote_thread, args=(mux, sid, remote), daemon=True
-        ).start()
+        try:
+            mux.send(sid, OPENED)
+            threading.Thread(
+                target=self._pump_remote_thread, args=(mux, sid, remote), daemon=True
+            ).start()
+        except (OSError, RuntimeError):
+            mux.finish(sid)
+            self.thread_slots.release()
 
     def _pump_remote_thread(self, mux: Mux, sid: int, remote: socket.socket) -> None:
         try:

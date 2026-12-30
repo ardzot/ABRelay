@@ -138,7 +138,7 @@ class BobTests(unittest.TestCase):
             seen.append(host)
             raise OSError("stop")
 
-        with mock.patch.object(bob, "_connect", return_value=object()), \
+        with mock.patch.object(bob, "_connect", return_value=mock.Mock(spec=socket.socket)), \
              mock.patch.object(relay, "ws_client_handshake", side_effect=handshake):
             with self.assertRaises(OSError):
                 bob._session()
@@ -152,7 +152,7 @@ class BobTests(unittest.TestCase):
     def test_backoff_resets_after_handshake(self):
         bob = relay.Bob(relay.Config(role="bob", alice="127.0.0.1:8443", tls=False))
         bob.backoff = 32.0
-        with mock.patch.object(bob, "_connect", return_value=object()), \
+        with mock.patch.object(bob, "_connect", return_value=mock.Mock(spec=socket.socket)), \
              mock.patch.object(relay, "ws_client_handshake"), \
              mock.patch.object(relay, "Mux", side_effect=OSError("stop")):
             with self.assertRaises(OSError):

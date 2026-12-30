@@ -82,7 +82,8 @@ class ProtocolTests(unittest.TestCase):
         try:
             limits = relay.Limits(max_stream_bytes=4)
             mux = relay.Mux(left, limits)
-            stream, _ = socket.socketpair()
+            stream, peer = socket.socketpair()
+            self.addCleanup(peer.close)
             mux.register(1, stream)
             with self.assertRaises(relay.StreamLimitError):
                 mux.send(1, relay.DATA, b"12345")
