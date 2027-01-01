@@ -50,7 +50,7 @@ import urllib.parse
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 LOG = logging.getLogger("abrelay")
-__version__ = "0.1.1"
+__version__ = "0.2.0"
 
 # ---------------------------------------------------------------------------
 # Frame type codes.
@@ -547,6 +547,7 @@ class Mux:
         self.stream_seen: Dict[int, float] = {}
         self.ready: Dict[int, threading.Event] = {}
         self.errors: Dict[int, str] = {}
+        self.opening: Dict[int, threading.Event] = {}
         # Flow control: tx_paused = peer told us to stop sending DATA on the
         # stream; rx_paused = we told the peer to stop (its client is slow).
         self.tx_paused: Set[int] = set()
@@ -569,7 +570,11 @@ class Mux:
             self.stream_bytes[sid] = 0
             self.stream_seen[sid] = time.monotonic()
             self.ready[sid] = threading.Event()
-        threading.Thread(target=self._write_stream, args=(sid, sock, writes), daemon=True).start()
+        try:
+            threading.Thread(target=self._write_stream, args=(sid, sock, writes), daemon=True).start()
+        except RuntimeError:
+            self.finish(sid, expected=sock)
+            raise StreamLimitError("writer unavailable")
 
     def account(self, sid: int, size: int) -> None:
         with self.state_lock:
@@ -596,8 +601,11 @@ class Mux:
         with self.state_lock:
             return self.streams.get(sid)
 
-    def finish(self, sid: int, error: str = "") -> None:
+    def finish(self, sid: int, error: str = "", expected=None) -> bool:
         with self.state_lock:
+            if expected is not None and self.streams.get(sid) is not expected:
+                return False
+            self.errors.pop(sid, None)
             sock = self.streams.pop(sid, None)
             self.write_queues.pop(sid, None)
             self.queued_bytes -= self.pending_write_bytes.pop(sid, 0)
@@ -609,11 +617,11 @@ class Mux:
             self.stream_seen.pop(sid, None)
             event = self.ready.pop(sid, None)
             if event:
-                self.errors.setdefault(sid, error or "stream closed")
                 event.set()
             self.state_lock.notify_all()
         if sock is not None:
             close_socket(sock)
+        return sock is not None
 
     def reject_open(self, sid: int, error: str) -> None:
         with self.state_lock:
@@ -633,6 +641,8 @@ class Mux:
         if event is None or not event.wait(self.limits.connect_timeout + 1):
             raise TimeoutError("destination open timed out")
         with self.state_lock:
+            if self.ready.get(sid) is not event:
+                raise ConnectionError("stream closed")
             error = self.errors.pop(sid, "")
             self.ready.pop(sid, None)
         if error:
@@ -640,6 +650,8 @@ class Mux:
 
     def finish_after_drain(self, sid: int) -> None:
         with self.state_lock:
+            if sid in self.opening:
+                self.opening[sid].set()
             if sid in self.streams:
                 self.draining_streams.add(sid)
 
@@ -668,14 +680,13 @@ class Mux:
         except OSError:
             # Release the stalled socket and its queue budget before a
             # potentially slow control-channel write.
-            self.finish(sid)
-            if not self.closed.is_set():
+            if self.finish(sid, expected=sock) and not self.closed.is_set():
                 try:
                     self.send(sid, CLOSE)
                 except (ConnectionError, OSError):
                     pass
         finally:
-            self.finish(sid)
+            self.finish(sid, expected=sock)
 
     def _resume_if_drained(self, sid: int) -> None:
         # Caller holds state_lock.
@@ -820,6 +831,8 @@ class Mux:
             if self.closed.is_set():
                 return
             self.closed.set()
+            for cancel in self.opening.values():
+                cancel.set()
             ids = list(self.streams)
         # Wake both directions without clearing SSLSocket's TLS state. Do
         # not release the descriptor for reuse while a reader is polling it.
@@ -1146,12 +1159,14 @@ class Alice:
                 mux.send(sid, DATA, data)
         except Exception:
             pass
-        finally:
+
+    @staticmethod
+    def _release_client(mux, client, sid):
+        if mux.finish(sid, expected=client):
             try:
                 mux.send(sid, CLOSE)
-            except Exception:
+            except OSError:
                 pass
-            mux.finish(sid)
 
     def _proxy_connect(self, sock: socket.socket, uri: str, headers: Dict[str, str]) -> None:
         if not proxy_authorized(self.cfg, headers):
@@ -1169,13 +1184,15 @@ class Alice:
             sock.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
             return
         try:
-            mux.wait_open(sid)
-        except Exception:
-            sock.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-            mux.finish(sid)
-            return
-        sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-        self._forward_client(mux, sock, sid)
+            try:
+                mux.wait_open(sid)
+            except Exception:
+                sock.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                return
+            sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            self._forward_client(mux, sock, sid)
+        finally:
+            self._release_client(mux, sock, sid)
 
     def _proxy_socks(self, sock: socket.socket, first: bytes) -> None:
         # Not called when connect_only is set. "first" is the version byte 0x05.
@@ -1226,14 +1243,16 @@ class Alice:
             sock.sendall(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
             return
         try:
-            mux.wait_open(sid)
-        except Exception:
-            sock.sendall(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
-            mux.finish(sid)
-            return
-        sock.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
-        sock.settimeout(self.cfg.limits.io_timeout)
-        self._forward_client(mux, sock, sid)
+            try:
+                mux.wait_open(sid)
+            except Exception:
+                sock.sendall(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
+                return
+            sock.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+            sock.settimeout(self.cfg.limits.io_timeout)
+            self._forward_client(mux, sock, sid)
+        finally:
+            self._release_client(mux, sock, sid)
 
     def _proxy_http(self, sock: socket.socket, first: bytes) -> None:
         try:
@@ -1276,13 +1295,15 @@ class Alice:
             sock.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
             return
         try:
-            mux.wait_open(sid)
-        except Exception:
-            sock.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-            mux.finish(sid)
-            return
-        mux.send(sid, DATA, request)
-        self._forward_client(mux, sock, sid)
+            try:
+                mux.wait_open(sid)
+            except Exception:
+                sock.sendall(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                return
+            mux.send(sid, DATA, request)
+            self._forward_client(mux, sock, sid)
+        finally:
+            self._release_client(mux, sock, sid)
 
     @staticmethod
     def _origin_form(head: bytes) -> bytes:
@@ -1386,14 +1407,19 @@ class Bob:
     def _connect(self) -> socket.socket:
         """Plain TCP (tls=false, e.g. to a local uTLS shim) or Python TLS."""
         host, port = parse_host_port(self.cfg.alice)
-        raw = socket.create_connection((host, port), timeout=self.cfg.limits.handshake_timeout)
-        # Leave the socket blocking — Mux.__init__ sets control_timeout.
+        timeout = self.cfg.limits.handshake_timeout
         if not self.cfg.tls:
-            return raw
+            return socket.create_connection((host, port), timeout=timeout)
+        # Validate local credentials before opening a remote connection.
         ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=self.cfg.ca_file)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(self.cfg.cert_file, self.cfg.key_file)
-        return ctx.wrap_socket(raw, server_hostname=self.cfg.server_name)
+        raw = socket.create_connection((host, port), timeout=timeout)
+        try:
+            return ctx.wrap_socket(raw, server_hostname=self.cfg.server_name)
+        except Exception:
+            close_socket(raw)
+            raise
 
     def _session(self) -> None:
         sock = self._connect()
@@ -1429,9 +1455,7 @@ class Bob:
                 if kind == PING:
                     mux.send(0, PONG, body)
                 elif kind == OPEN:
-                    threading.Thread(
-                        target=self._open_stream, args=(mux, sid, body), daemon=True
-                    ).start()
+                    self._spawn_stream(mux, sid, body)
                 elif kind == DATA:
                     mux.receive(sid, body)
                 elif kind == CLOSE:
@@ -1461,13 +1485,47 @@ class Bob:
                 except Exception:
                     return
 
-    def _open_stream(self, mux: Mux, sid: int, body: bytes) -> None:
+    def _spawn_stream(self, mux, sid, body):
+        # Bound DNS and TCP setup as well as established connections.
+        with mux.state_lock:
+            if mux.closed.is_set() or sid in mux.opening or sid in mux.streams:
+                return
+            if (not sid or mux.draining or
+                    len(mux.opening) + len(mux.streams) >= mux.limits.max_streams or
+                    not self.thread_slots.acquire(blocking=False)):
+                cancel = None
+            else:
+                cancel = mux.opening[sid] = threading.Event()
+        if cancel is None:
+            mux.send(sid, OPENED, b"ERR stream limit reached")
+            return
+        try:
+            threading.Thread(target=self._open_worker,
+                             args=(mux, sid, body, cancel), daemon=True).start()
+        except RuntimeError:
+            with mux.state_lock:
+                mux.opening.pop(sid, None)
+            self.thread_slots.release()
+            mux.send(sid, OPENED, b"ERR worker unavailable")
+
+    def _open_worker(self, mux, sid, body, cancel):
+        try:
+            self._open_stream(mux, sid, body, cancel)
+        finally:
+            with mux.state_lock:
+                if mux.opening.get(sid) is cancel:
+                    del mux.opening[sid]
+            self.thread_slots.release()
+
+    def _open_stream(self, mux, sid, body, cancel):
         try:
             mode, target = body.decode().split(" ", 1)
             host, port = parse_host_port(target, 443 if mode == "connect" else 80)
             destinations = resolve_destination(host, port, self.cfg.destination_allowlist)
             remote: Optional[socket.socket] = None
             for address, rport in destinations:
+                if cancel.is_set():
+                    return
                 try:
                     remote = socket.create_connection(
                         (address, rport), timeout=self.cfg.limits.connect_timeout
@@ -1479,40 +1537,28 @@ class Bob:
             if remote is None:
                 raise OSError("could not connect to destination")
             try:
-                mux.register(sid, remote)
+                with mux.state_lock:
+                    if cancel.is_set():
+                        close_socket(remote)
+                        return
+                    mux.register(sid, remote)
+                    del mux.opening[sid]
             except Exception:
                 close_socket(remote)
                 raise
-        except Exception as exc:
-            err = ("ERR " + str(exc)).encode("utf-8", "replace")[: mux.limits.max_frame_bytes - 5]
-            try:
-                mux.send(sid, OPENED, err)
-            except Exception:
-                pass
-            mux.reject_open(sid, str(exc))
-            mux.finish(sid, str(exc))
-            return
-        if not self.thread_slots.acquire(blocking=False):
-            try:
-                mux.send(sid, OPENED, b"ERR thread limit reached")
-            except Exception:
-                pass
-            mux.finish(sid)
+        except Exception:
+            if not cancel.is_set():
+                try:
+                    mux.send(sid, OPENED, b"ERR destination unavailable")
+                except OSError:
+                    pass
             return
         try:
             mux.send(sid, OPENED)
-            threading.Thread(
-                target=self._pump_remote_thread, args=(mux, sid, remote), daemon=True
-            ).start()
-        except (OSError, RuntimeError):
-            mux.finish(sid)
-            self.thread_slots.release()
-
-    def _pump_remote_thread(self, mux: Mux, sid: int, remote: socket.socket) -> None:
-        try:
-            self._pump_remote(mux, sid, remote)
-        finally:
-            self.thread_slots.release()
+        except OSError:
+            mux.finish(sid, expected=remote)
+            return
+        self._pump_remote(mux, sid, remote)
 
     def _pump_remote(self, mux: Mux, sid: int, remote: socket.socket) -> None:
         try:
@@ -1524,11 +1570,11 @@ class Bob:
         except Exception:
             pass
         finally:
-            try:
-                mux.send(sid, CLOSE)
-            except Exception:
-                pass
-            mux.finish(sid)
+            if mux.finish(sid, expected=remote):
+                try:
+                    mux.send(sid, CLOSE)
+                except OSError:
+                    pass
 
 
 # ---------------------------------------------------------------------------
